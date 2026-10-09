@@ -25,6 +25,8 @@ import subprocess
 import sys
 from fsverity_digests_pb2 import FSVerityDigests
 
+import utils.transport
+import utils.session
 HASH_ALGORITHM = 'sha256'
 
 def _digest(fsverity_path, input_file):
