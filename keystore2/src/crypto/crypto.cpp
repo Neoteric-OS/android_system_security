@@ -30,6 +30,7 @@
 #include <openssl/evp.h>
 #include <openssl/hkdf.h>
 #include <openssl/hmac.h>
+#include <openssl/asn1.h>
 #include <openssl/obj.h>
 #include <openssl/pkcs8.h>
 #include <openssl/rand.h>
@@ -502,12 +503,17 @@ static X509* getSoftwareRootCert() {
         X509_NAME* name = X509_get_subject_name(cert.get());
         X509_NAME_add_entry_by_txt(
             name, "CN", MBSTRING_ASC,
-            reinterpret_cast<const uint8_t*>("Android Software Attestation Root"), -1, -1, 0);
+            reinterpret_cast<const uint8_t*>("Android Keystore Key"), -1, -1, 0);
         X509_set_issuer_name(cert.get(), name);
         bssl::UniquePtr<BASIC_CONSTRAINTS> bc(BASIC_CONSTRAINTS_new());
         if (bc) {
             bc->ca = 1;
             X509_add1_ext_i2d(cert.get(), NID_basic_constraints, bc.get(), 1, 0);
+        }
+        // Declare keyCertSign so the self-signed software root is a valid CA.
+        bssl::UniquePtr<ASN1_BIT_STRING> key_usage(ASN1_BIT_STRING_new());
+        if (key_usage && ASN1_BIT_STRING_set_bit(key_usage.get(), 5, 1)) {
+            X509_add1_ext_i2d(cert.get(), NID_key_usage, key_usage.get(), 1, 0);
         }
         if (!keystore::signCert(cert.get(), root_key)) {
             s_root_cert = std::move(cert);

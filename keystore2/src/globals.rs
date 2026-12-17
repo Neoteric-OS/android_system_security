@@ -17,6 +17,7 @@
 //! to talk to.
 
 use crate::async_task::AsyncTask;
+use crate::attestation_compat::is_simulated_blob;
 use crate::gc::Gc;
 use crate::km_compat::{BacklevelKeyMintWrapper, KeyMintV1};
 use crate::ks_err;
@@ -179,6 +180,14 @@ static GC: LazyLock<Arc<Gc>> = LazyLock::new(|| {
     Arc::new(Gc::new_init_with(ASYNC_TASK.clone(), || {
         (
             Box::new(|uuid, blob| {
+                // Software-simulated keys carry the KMCPTkey\0 prefix and exist
+                // only in the Keystore database, not in any KeyMint hardware.
+                // There is nothing to invalidate in hardware, and passing the
+                // raw PKCS#8 material to a hardware deleteKey would fail with
+                // INVALID_KEY_BLOB.
+                if is_simulated_blob(blob) {
+                    return Ok(());
+                }
                 let km_dev = get_keymint_dev_by_uuid(uuid).map(|(dev, _)| dev)?;
                 let _wp = wd::watch("invalidate key closure: calling IKeyMintDevice::deleteKey");
                 map_km_error(km_dev.deleteKey(blob))
@@ -216,6 +225,10 @@ fn keymint_service_name(security_level: &SecurityLevel) -> Result<Option<String>
                 None
             }
         }
+        // Software-simulated keys are not backed by a native KeyMint instance;
+        // they are handled by the software KeyMint device exposed through the
+        // keystore compat service (see connect_keymint's compat fallback).
+        SecurityLevel::SOFTWARE => None,
         _ => {
             return Err(Error::Km(ErrorCode::HARDWARE_TYPE_UNAVAILABLE)).context(ks_err!(
                 "Trying to find keymint for security level: {:?}",

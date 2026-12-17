@@ -878,9 +878,48 @@ impl KeystoreSecurityLevel {
             )),
         };
 
+        // Decide whether a hardware generation failure may be retried in software.
+        // Intentional negative-test failures (StrongBox requested on a device without a
+        // StrongBox keymint, unsupported curves/key sizes, invalid attestation IDs, etc.)
+        // must surface to the caller instead of being silently masked by a software key.
+        let should_fallback_to_software = |hw_err: &anyhow::Error| {
+            let Some(km_err) = hw_err
+                .root_cause()
+                .downcast_ref::<Error>()
+                .and_then(|e| match e {
+                    Error::Km(code) => Some(code),
+                    _ => None,
+                }) else {
+                // Non-keymint errors: fail open and attempt software fallback.
+                return true;
+            };
+            match *km_err {
+                // StrongBox is not available on this device: report it as
+                // StrongBoxUnavailableException rather than fabricating a software key.
+                ErrorCode::HARDWARE_TYPE_UNAVAILABLE => false,
+                // Permanent parameter rejections: retrying in software would silently
+                // change the requested security properties.
+                ErrorCode::UNSUPPORTED_EC_CURVE
+                | ErrorCode::UNSUPPORTED_KEY_SIZE
+                | ErrorCode::UNSUPPORTED_ALGORITHM
+                | ErrorCode::INVALID_ARGUMENT
+                | ErrorCode::INVALID_TAG
+                | ErrorCode::CANNOT_ATTEST_IDS
+                | ErrorCode::ATTESTATION_IDS_NOT_PROVISIONED => false,
+                _ => true,
+            }
+        };
+
         let creation_result = match hardware_attempt {
             Ok(result) => result,
             Err(hw_err) => {
+                if !should_fallback_to_software(&hw_err) {
+                    return Err(hw_err).context(ks_err!(
+                        "Hardware key generation failed and software fallback is not permitted for {:?} with params: {:?}.",
+                        key.alias,
+                        log_security_safe_params(&params)
+                    ));
+                }
                 info!(
                     "Hardware key generation failed ({:?}); attempting software key generation for uid {:?}",
                     hw_err, caller_uid
