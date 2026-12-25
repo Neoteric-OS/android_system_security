@@ -19,11 +19,11 @@ mod error;
 pub mod zvec;
 pub use error::Error;
 use keystore2_crypto_bindgen::{
-    extractSubjectFromCertificate, generateSoftwareAttestedKey, getSoftwareRootCertDer, hmacSha256,
-    randomBytes, AES_gcm_decrypt, AES_gcm_encrypt, ECDHComputeKey, ECKEYGenerateKey,
-    ECKEYMarshalPrivateKey, ECKEYParsePrivateKey, ECPOINTOct2Point, ECPOINTPoint2Oct, EC_KEY_free,
-    EC_KEY_get0_public_key, EC_POINT_free, HKDFExpand, HKDFExtract, EC_KEY, EC_POINT,
-    EVP_MAX_MD_SIZE, PBKDF2,
+    extractSubjectFromCertificate, generateSoftwareCertificate, generateSoftwareKeyMaterial,
+    getSoftwareRootCertDer, hmacSha256, randomBytes, AES_gcm_decrypt, AES_gcm_encrypt,
+    ECDHComputeKey, ECKEYGenerateKey, ECKEYMarshalPrivateKey, ECKEYParsePrivateKey,
+    ECPOINTOct2Point, ECPOINTPoint2Oct, EC_KEY_free, EC_KEY_get0_public_key, EC_POINT_free,
+    HKDFExpand, HKDFExtract, EC_KEY, EC_POINT, EVP_MAX_MD_SIZE, PBKDF2,
 };
 use std::convert::TryFrom;
 use std::convert::TryInto;
@@ -504,6 +504,24 @@ pub fn parse_subject_from_certificate(cert_buf: &[u8]) -> Result<Vec<u8>, Error>
     Ok(retval)
 }
 
+/// KeyMint KeyFormat value for PKCS#8 asymmetric key material.
+pub const SOFTWARE_KEY_FORMAT_PKCS8: i32 = 1;
+/// KeyMint KeyFormat value for raw symmetric key material.
+pub const SOFTWARE_KEY_FORMAT_RAW: i32 = 3;
+
+/// Certificate generation mode matching the C++ SOFTWARE_CERT_* constants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoftwareCertMode {
+    /// Leaf certificate attested by the built-in software root chain.
+    AttestedRootChain = 0,
+    /// Leaf certificate attested and signed by an externally supplied key.
+    AttestedExternalSigner = 1,
+    /// Self-signed certificate for a signing key without attestation.
+    SelfSigned = 2,
+    /// Certificate with an intentionally empty signature for a non-signing key.
+    EmptySignature = 3,
+}
+
 /// Returns the DER-encoded software root certificate.
 pub fn software_root_cert_der() -> Result<Vec<u8>, Error> {
     let mut cert_buf = vec![0u8; 4096];
@@ -525,59 +543,133 @@ pub fn software_root_cert_der() -> Result<Vec<u8>, Error> {
     Ok(cert_buf)
 }
 
-/// Generates a software-backed key and attestation certificate.
+/// Generate software-backed key material matching the requested KeyMint parameters.
 ///
-/// Returns `(pkcs8_private_key, der_certificate)`.
-pub fn generate_software_attested_key(
-    key_type: i32,
-    rsa_key_size: i32,
-    challenge: &[u8],
-    attest_app_id: &[u8],
-    is_attest_key: bool,
-) -> Result<(Vec<u8>, Vec<u8>), Error> {
-    let mut privkey_buf = vec![0u8; 4096];
-    let mut privkey_len: usize = 0;
-    let mut cert_buf = vec![0u8; 4096];
+/// Returns `(key_material, key_format)` where `key_format` is a KeyMint KeyFormat value.
+pub fn generate_software_key_material(
+    algorithm: i32,
+    key_size_bits: i32,
+    rsa_public_exponent: u64,
+    ec_curve: i32,
+    is_agree_key: bool,
+) -> Result<(Vec<u8>, i32), Error> {
+    let mut key_buf = vec![0u8; 16384];
+    let mut key_len: usize = 0;
+    let mut key_format: i32 = 0;
+    // Safety: inputs are plain values and output buffers are valid for the given lengths.
+    let ok = unsafe {
+        generateSoftwareKeyMaterial(
+            algorithm,
+            key_size_bits,
+            rsa_public_exponent,
+            ec_curve,
+            if is_agree_key { 1 } else { 0 },
+            key_buf.as_mut_ptr(),
+            key_buf.len(),
+            &mut key_len,
+            &mut key_format,
+        )
+    };
+    if !ok || key_len == 0 || key_len > key_buf.len() {
+        return Err(Error::GenerateKeyFailed);
+    }
+    key_buf.truncate(key_len);
+    Ok((key_buf, key_format))
+}
 
-    // Safety: generateSoftwareAttestedKey reads at most input lengths from inputs and writes at most
-    // buffer capacities to privkey_buf and cert_buf.
+/// Generate a DER-encoded X.509 leaf certificate for an asymmetric software key.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_software_certificate(
+    key_data: &[u8],
+    key_format: i32,
+    algorithm: i32,
+    ec_curve: i32,
+    mode: SoftwareCertMode,
+    signer_pkcs8: &[u8],
+    issuer_subject: &[u8],
+    serial_content: Option<&[u8]>,
+    subject_der: &[u8],
+    not_before_ms: i64,
+    not_after_ms: i64,
+    key_usage_bits: u32,
+    is_ca: bool,
+    attestation_ext_der: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let mut cert_buf = vec![0u8; 4096];
+    let (serial_ptr, serial_len) = match serial_content {
+        Some(s) if !s.is_empty() => (s.as_ptr(), s.len()),
+        _ => (std::ptr::null::<u8>(), 0),
+    };
+    let signer_ptr = signer_pkcs8.as_ptr();
+    let signer_len = if signer_pkcs8.is_empty() { 0 } else { signer_pkcs8.len() };
+    let issuer_ptr = issuer_subject.as_ptr();
+    let issuer_len = if issuer_subject.is_empty() { 0 } else { issuer_subject.len() };
+    let subj_ptr = subject_der.as_ptr();
+    let subj_len = if subject_der.is_empty() { 0 } else { subject_der.len() };
+    let ext_ptr = attestation_ext_der.as_ptr();
+    let ext_len = if attestation_ext_der.is_empty() { 0 } else { attestation_ext_der.len() };
+
+    // Safety: All input slices and buffers remain valid for the duration of the call, and
+    // `cert_buf` is initialized with exactly the capacity passed to the C function.
     let mut size = unsafe {
-        generateSoftwareAttestedKey(
-            key_type,
-            rsa_key_size,
-            challenge.as_ptr(),
-            challenge.len(),
-            attest_app_id.as_ptr(),
-            attest_app_id.len(),
-            if is_attest_key { 1 } else { 0 },
-            privkey_buf.as_mut_ptr(),
-            privkey_buf.len(),
-            &mut privkey_len,
+        generateSoftwareCertificate(
+            key_data.as_ptr(),
+            key_data.len(),
+            key_format,
+            algorithm,
+            ec_curve,
+            mode as i32,
+            signer_ptr,
+            signer_len,
+            issuer_ptr,
+            issuer_len,
+            serial_ptr,
+            serial_len,
+            subj_ptr,
+            subj_len,
+            not_before_ms,
+            not_after_ms,
+            key_usage_bits,
+            if is_ca { 1 } else { 0 },
+            ext_ptr,
+            ext_len,
             cert_buf.as_mut_ptr(),
             cert_buf.len(),
         )
     };
-
     if size == 0 {
         return Err(Error::GenerateKeyFailed);
     }
-
     if size < 0 {
         let needed = usize::try_from(-size).map_err(|_| Error::GenerateKeyFailed)?;
+        if needed > (1 << 20) {
+            return Err(Error::GenerateKeyFailed);
+        }
         cert_buf = vec![0u8; needed];
-        // Safety: Same as above with resized output buffer.
+        // Safety: The resized buffer is initialized and has the exact capacity passed to the C
+        // function; all input pointers and lengths are unchanged and remain valid.
         size = unsafe {
-            generateSoftwareAttestedKey(
-                key_type,
-                rsa_key_size,
-                challenge.as_ptr(),
-                challenge.len(),
-                attest_app_id.as_ptr(),
-                attest_app_id.len(),
-                if is_attest_key { 1 } else { 0 },
-                privkey_buf.as_mut_ptr(),
-                privkey_buf.len(),
-                &mut privkey_len,
+            generateSoftwareCertificate(
+                key_data.as_ptr(),
+                key_data.len(),
+                key_format,
+                algorithm,
+                ec_curve,
+                mode as i32,
+                signer_ptr,
+                signer_len,
+                issuer_ptr,
+                issuer_len,
+                serial_ptr,
+                serial_len,
+                subj_ptr,
+                subj_len,
+                not_before_ms,
+                not_after_ms,
+                key_usage_bits,
+                if is_ca { 1 } else { 0 },
+                ext_ptr,
+                ext_len,
                 cert_buf.as_mut_ptr(),
                 cert_buf.len(),
             )
@@ -586,10 +678,8 @@ pub fn generate_software_attested_key(
             return Err(Error::GenerateKeyFailed);
         }
     }
-
-    privkey_buf.truncate(privkey_len);
     cert_buf.truncate(size as usize);
-    Ok((privkey_buf, cert_buf))
+    Ok(cert_buf)
 }
 
 #[cfg(test)]

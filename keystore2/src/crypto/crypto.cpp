@@ -24,19 +24,26 @@
 #include <assert.h>
 #include <log/log.h>
 #include <openssl/aes.h>
+#include <openssl/asn1.h>
+#include <openssl/bn.h>
+#include <openssl/bytestring.h>
 #include <openssl/ec.h>
 #include <openssl/ec_key.h>
 #include <openssl/ecdh.h>
 #include <openssl/evp.h>
 #include <openssl/hkdf.h>
 #include <openssl/hmac.h>
+#include <openssl/mem.h>
 #include <openssl/obj.h>
 #include <openssl/pkcs8.h>
 #include <openssl/rand.h>
 #include <openssl/rsa.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <ctime>
 #include <memory>
@@ -331,49 +338,37 @@ int extractSubjectFromCertificate(const uint8_t* cert_buf, size_t cert_len, uint
     return i2d_X509_NAME(subject, &tmp);
 }
 
-static bool parseHexDigestProperty(const std::string& value, std::vector<uint8_t>* out) {
-    if (!out || value.size() != 64) {
-        return false;
-    }
-    auto nibble = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    out->clear();
-    out->reserve(32);
-    for (size_t i = 0; i < value.size(); i += 2) {
-        int hi = nibble(value[i]);
-        int lo = nibble(value[i + 1]);
-        if (hi < 0 || lo < 0) return false;
-        out->push_back(static_cast<uint8_t>((hi << 4) | lo));
-    }
-    return out->size() == 32;
-}
+namespace {
 
-static bool isAllZeroDigest(const std::vector<uint8_t>& v) {
-    if (v.empty()) return true;
-    for (uint8_t b : v) {
-        if (b != 0) return false;
-    }
-    return true;
-}
+constexpr const char kSoftwareRootCommonName[] = "Android Keystore Key";
+constexpr const uint8_t kDefaultCertSerial[] = {0x01};
+constexpr int64_t kUndefinedNotAfterMs = 253402300799000LL;
+constexpr int64_t kMaxTimeMs = kUndefinedNotAfterMs;
 
-static bool readBootDigestProperty(const char* prop_name, std::vector<uint8_t>* out) {
-    if (!prop_name || !out) return false;
-    const std::string value = android::base::GetProperty(prop_name, "");
-    if (!parseHexDigestProperty(value, out)) return false;
-    if (isAllZeroDigest(*out)) return false;
-    return true;
-}
+// KeyMint Algorithm enum values.
+constexpr int kAlgRsa = 1;
+constexpr int kAlgEc = 3;
+constexpr int kAlgAes = 32;
+constexpr int kAlgTripleDes = 33;
+constexpr int kAlgHmac = 128;
 
-static void appendDerLength(std::vector<uint8_t>* out, size_t len) {
+// KeyMint EcCurve enum values.
+constexpr int kCurveP224 = 0;
+constexpr int kCurveP256 = 1;
+constexpr int kCurveP384 = 2;
+constexpr int kCurveP521 = 3;
+constexpr int kCurve25519 = 4;
+
+// KeyMint KeyFormat enum values.
+constexpr int kKeyFormatPkcs8 = 1;
+constexpr int kKeyFormatRaw = 3;
+
+void appendDerLength(std::vector<uint8_t>* out, size_t len) {
     if (len < 0x80) {
         out->push_back(static_cast<uint8_t>(len));
         return;
     }
-    uint8_t tmp[8];
+    std::array<uint8_t, sizeof(size_t)> tmp{};
     size_t n = 0;
     size_t v = len;
     while (v > 0) {
@@ -386,101 +381,227 @@ static void appendDerLength(std::vector<uint8_t>* out, size_t len) {
     }
 }
 
-static std::vector<uint8_t> makeDerTlv(uint8_t tag, const std::vector<uint8_t>& value) {
-    std::vector<uint8_t> out;
-    out.reserve(1 + 5 + value.size());
-    out.push_back(tag);
-    appendDerLength(&out, value.size());
-    out.insert(out.end(), value.begin(), value.end());
-    return out;
+bool isSupportedAsymmetricAlgorithm(int algorithm) {
+    return algorithm == kAlgRsa || algorithm == kAlgEc;
 }
 
-static std::vector<uint8_t> makeDerInteger(uint64_t value) {
-    std::vector<uint8_t> bytes;
-    do {
-        bytes.insert(bytes.begin(), static_cast<uint8_t>(value & 0xFF));
-        value >>= 8;
-    } while (value != 0);
-    if (bytes[0] & 0x80) bytes.insert(bytes.begin(), 0x00);
-    return makeDerTlv(0x02, bytes);
+bool isSupportedSymmetricAlgorithm(int algorithm) {
+    return algorithm == kAlgAes || algorithm == kAlgTripleDes || algorithm == kAlgHmac;
 }
 
-static uint32_t osVersionFromProperty() {
-    const std::string release = android::base::GetProperty("ro.build.version.release", "");
-    int major = 0, minor = 0, sub = 0;
-    if (sscanf(release.c_str(), "%d.%d.%d", &major, &minor, &sub) < 1) return 0;
-    return major * 10000 + minor * 100 + sub;
+int ecCurveToNid(int ec_curve) {
+    switch (ec_curve) {
+        case kCurveP224:
+            return NID_secp224r1;
+        case kCurveP256:
+            return NID_X9_62_prime256v1;
+        case kCurveP384:
+            return NID_secp384r1;
+        case kCurveP521:
+            return NID_secp521r1;
+        default:
+            return NID_undef;
+    }
 }
 
-static uint32_t patchLevelFromProperty(bool with_day) {
-    const std::string patch = android::base::GetProperty("ro.build.version.security_patch", "");
-    int year = 0, month = 0, day = 0;
-    if (sscanf(patch.c_str(), "%d-%d-%d", &year, &month, &day) != 3) return 0;
-    return with_day ? year * 10000 + month * 100 + day : year * 100 + month;
+bool encodePkeyToPkcs8(const EVP_PKEY* pkey, std::vector<uint8_t>* out) {
+    if (!pkey || !out) return false;
+    CBB cbb;
+    uint8_t* der = nullptr;
+    size_t der_len = 0;
+    if (!CBB_init(&cbb, 0)) return false;
+    bool ok = EVP_marshal_private_key(&cbb, pkey) == 1 && CBB_finish(&cbb, &der, &der_len) == 1;
+    if (!ok) {
+        CBB_cleanup(&cbb);
+        OPENSSL_free(der);
+        return false;
+    }
+    out->assign(der, der + der_len);
+    OPENSSL_free(der);
+    return true;
 }
 
-static std::vector<uint8_t> makeExplicitContextTlv(uint32_t tag_no,
-                                                   const std::vector<uint8_t>& val) {
-    std::vector<uint8_t> out;
-    if (tag_no < 31) {
-        out.push_back(static_cast<uint8_t>(0xA0 | tag_no));
-    } else {
-        out.push_back(0xBF);
-        if (tag_no < 128) {
-            out.push_back(static_cast<uint8_t>(tag_no));
-        } else {
-            out.push_back(static_cast<uint8_t>((tag_no >> 7) | 0x80));
-            out.push_back(static_cast<uint8_t>(tag_no & 0x7F));
+bssl::UniquePtr<EVP_PKEY> loadPkcs8PrivateKey(const uint8_t* data, size_t len) {
+    if (!data || len == 0) return nullptr;
+    const uint8_t* p = data;
+    std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> p8(
+        d2i_PKCS8_PRIV_KEY_INFO(nullptr, &p, static_cast<long>(len)),
+        PKCS8_PRIV_KEY_INFO_free);
+    if (p8 && p == data + len) {
+        return bssl::UniquePtr<EVP_PKEY>(EVP_PKCS82PKEY(p8.get()));
+    }
+    // Also accept traditional RSA/EC private key encodings for compatibility
+    // with legacy software KeyMint blobs exported by sw_keyblob.
+    const uint8_t* q = data;
+    bssl::UniquePtr<EVP_PKEY> pkey(d2i_AutoPrivateKey(nullptr, &q, static_cast<long>(len)));
+    if (!pkey || q != data + len) return nullptr;
+    return pkey;
+}
+
+bool setSerialNumberFromContent(X509* cert, const uint8_t* content, size_t len) {
+    if (!cert || !content || len == 0) return false;
+    std::vector<uint8_t> der;
+    der.push_back(0x02);  // INTEGER
+    appendDerLength(&der, len);
+    der.insert(der.end(), content, content + len);
+    const uint8_t* p = der.data();
+    bssl::UniquePtr<ASN1_INTEGER> serial(
+        d2i_ASN1_INTEGER(nullptr, &p, static_cast<long>(der.size())));
+    if (!serial || p != der.data() + der.size()) return false;
+    return X509_set_serialNumber(cert, serial.get()) == 1;
+}
+
+bool setCertTime(ASN1_TIME* out, int64_t time_ms) {
+    if (!out) return false;
+    // Match the KeyMint TA, which clamps negative dates to the Unix epoch.
+    if (time_ms < 0) time_ms = 0;
+    if (time_ms > kMaxTimeMs) time_ms = kMaxTimeMs;
+    auto time_str = keystore::toTimeString(time_ms);
+    if (!time_str) return false;
+    return ASN1_TIME_set_string(out, time_str->data()) == 1;
+}
+
+bool addKeyUsageExtension(X509* cert, uint32_t bits) {
+    bssl::UniquePtr<ASN1_BIT_STRING> key_usage(ASN1_BIT_STRING_new());
+    if (!key_usage) return false;
+    // KeyUsage bit numbers: 0=digitalSignature, 2=keyEncipherment,
+    // 3=dataEncipherment, 4=keyAgreement, 5=keyCertSign.
+    for (int bit = 0; bit <= 8; ++bit) {
+        if ((bits & (1u << bit)) != 0) {
+            if (!ASN1_BIT_STRING_set_bit(key_usage.get(), bit, 1)) return false;
         }
     }
-    appendDerLength(&out, val.size());
-    out.insert(out.end(), val.begin(), val.end());
-    return out;
+    return X509_add1_ext_i2d(cert, NID_key_usage, key_usage.get(), /*critical=*/1, 0) == 1;
 }
 
-static bool sha256OfBytes(const uint8_t* data, size_t len, std::vector<uint8_t>* out) {
-    if (!data || !out) return false;
-    out->assign(SHA256_DIGEST_LENGTH, 0);
-    return SHA256(data, len, out->data()) != nullptr;
+bool addBasicConstraintsExtension(X509* cert, bool is_ca) {
+    bssl::UniquePtr<BASIC_CONSTRAINTS> bc(BASIC_CONSTRAINTS_new());
+    if (!bc) return false;
+    bc->ca = is_ca ? 1 : 0;
+    bc->pathlen = nullptr;
+    return X509_add1_ext_i2d(cert, NID_basic_constraints, bc.get(), /*critical=*/1, 0) == 1;
 }
 
-static void resolveVerifiedBootFields(std::vector<uint8_t>* out_key,
-                                      std::vector<uint8_t>* out_hash) {
-    if (!out_key || !out_hash) return;
-    out_key->clear();
-    out_hash->clear();
+bool addAttestationExtension(X509* cert, const uint8_t* der, size_t len) {
+    if (!der || len == 0) return true;
+    bssl::UniquePtr<ASN1_OBJECT> oid(OBJ_txt2obj("1.3.6.1.4.1.11129.2.1.17", 1));
+    if (!oid) return false;
+    bssl::UniquePtr<ASN1_OCTET_STRING> oct(ASN1_OCTET_STRING_new());
+    if (!oct || !ASN1_OCTET_STRING_set(oct.get(), der, static_cast<int>(len))) return false;
+    bssl::UniquePtr<X509_EXTENSION> ext(
+        X509_EXTENSION_create_by_OBJ(nullptr, oid.get(), /*critical=*/0, oct.get()));
+    if (!ext) return false;
+    return X509_add_ext(cert, ext.get(), -1) == 1;
+}
 
-    readBootDigestProperty("ro.boot.vbmeta.digest", out_hash);
-    readBootDigestProperty("ro.boot.vbmeta.public_key_digest", out_key);
-
-    if (out_key->size() != 32 || isAllZeroDigest(*out_key)) {
-        static constexpr char kFallbackKeySeed[] = "keystore_compat_verified_boot_key_seed_v1";
-        sha256OfBytes(reinterpret_cast<const uint8_t*>(kFallbackKeySeed),
-                      sizeof(kFallbackKeySeed) - 1, out_key);
+int signatureAlgNidForPkey(EVP_PKEY* pkey) {
+    if (!pkey) return NID_undef;
+    switch (EVP_PKEY_id(pkey)) {
+        case EVP_PKEY_RSA:
+            return NID_sha256WithRSAEncryption;
+        case EVP_PKEY_EC:
+            return NID_ecdsa_with_SHA256;
+        case EVP_PKEY_ED25519:
+            return NID_ED25519;
+        case EVP_PKEY_X25519:
+            // KeyMint's cert.rs uses the Ed25519 OID for all Curve25519 keys.
+            return NID_ED25519;
+        default:
+            return NID_undef;
     }
-    if (out_hash->size() != 32 || isAllZeroDigest(*out_hash)) {
-        static constexpr char kFallbackHashSeed[] = "keystore_compat_verified_boot_hash_seed_v1";
-        sha256OfBytes(reinterpret_cast<const uint8_t*>(kFallbackHashSeed),
-                      sizeof(kFallbackHashSeed) - 1, out_hash);
-    }
 }
 
-static EVP_PKEY* getSoftwareRootKey() {
+bool setCertSignatureAlgo(X509* cert, int nid) {
+    if (!cert || nid == NID_undef) return false;
+    bssl::UniquePtr<X509_ALGOR> alg(X509_ALGOR_new());
+    if (!alg) return false;
+    int ptype = V_ASN1_UNDEF;
+    if (nid == NID_sha256WithRSAEncryption) {
+        ptype = V_ASN1_NULL;
+    }
+    if (!X509_ALGOR_set0(alg.get(), OBJ_nid2obj(nid), ptype, nullptr)) return false;
+    return X509_set1_signature_algo(cert, alg.get()) == 1;
+}
+
+bool signTbsWithKey(X509* cert, EVP_PKEY* signer) {
+    if (!cert || !signer) return false;
+    int nid = signatureAlgNidForPkey(signer);
+    if (nid == NID_undef) return false;
+    if (!setCertSignatureAlgo(cert, nid)) return false;
+
+    uint8_t* tbs = nullptr;
+    int tbs_len = i2d_re_X509_tbs(cert, &tbs);
+    if (tbs_len <= 0 || !tbs) {
+        OPENSSL_free(tbs);
+        return false;
+    }
+    std::unique_ptr<uint8_t, decltype(&OPENSSL_free)> tbs_guard(tbs, OPENSSL_free);
+
+    bssl::ScopedEVP_MD_CTX ctx;
+    const EVP_MD* md = nullptr;
+    const int key_type = EVP_PKEY_id(signer);
+    if (key_type == EVP_PKEY_RSA || key_type == EVP_PKEY_EC) {
+        md = EVP_sha256();
+    } else if (key_type != EVP_PKEY_ED25519) {
+        return false;
+    }
+    if (!EVP_DigestSignInit(ctx.get(), nullptr, md, nullptr, signer)) return false;
+    size_t sig_len = 0;
+    if (!EVP_DigestSign(ctx.get(), nullptr, &sig_len, tbs, static_cast<size_t>(tbs_len))) {
+        return false;
+    }
+    std::vector<uint8_t> sig(sig_len);
+    if (!EVP_DigestSign(ctx.get(), sig.data(), &sig_len, tbs, static_cast<size_t>(tbs_len))) {
+        return false;
+    }
+    sig.resize(sig_len);
+    return X509_set1_signature_value(cert, sig.data(), sig.size()) == 1;
+}
+
+// A self-signed certificate whose signature is intentionally empty (AIDL case 4).
+bool setEmptySignature(X509* cert, EVP_PKEY* subject_key) {
+    if (!cert || !subject_key) return false;
+    int nid = signatureAlgNidForPkey(subject_key);
+    if (nid == NID_undef) return false;
+    // Re-encode the TBS with the correct signature algorithm before attaching the
+    // empty signature so the TBSCertificate's signature field matches.
+    if (!setCertSignatureAlgo(cert, nid)) return false;
+    uint8_t* tbs = nullptr;
+    int tbs_len = i2d_re_X509_tbs(cert, &tbs);
+    OPENSSL_free(tbs);
+    if (tbs_len <= 0) return false;
+    static const uint8_t kEmpty = 0;
+    return X509_set1_signature_value(cert, &kEmpty, 0) == 1;
+}
+
+EVP_PKEY* getSoftwareRootKey() {
     static bssl::UniquePtr<EVP_PKEY> s_root_key;
     static std::once_flag s_key_once;
     std::call_once(s_key_once, []() {
         bssl::UniquePtr<EC_KEY> ec(EC_KEY_new_by_curve_name(NID_X9_62_prime256v1));
         if (ec && EC_KEY_generate_key(ec.get())) {
-            s_root_key.reset(EVP_PKEY_new());
-            if (s_root_key) {
-                EVP_PKEY_set1_EC_KEY(s_root_key.get(), ec.get());
+            bssl::UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
+            if (pkey && EVP_PKEY_set1_EC_KEY(pkey.get(), ec.get())) {
+                s_root_key = std::move(pkey);
             }
         }
     });
     return s_root_key.get();
 }
 
-static X509* getSoftwareRootCert() {
+X509_NAME* makeRootSubjectName() {
+    X509_NAME* name = X509_NAME_new();
+    if (!name) return nullptr;
+    if (!X509_NAME_add_entry_by_txt(
+            name, "CN", MBSTRING_ASC,
+            reinterpret_cast<const uint8_t*>(kSoftwareRootCommonName), -1, -1, 0)) {
+        X509_NAME_free(name);
+        return nullptr;
+    }
+    return name;
+}
+
+X509* getSoftwareRootCert() {
     static bssl::UniquePtr<X509> s_root_cert;
     static std::once_flag s_cert_once;
     std::call_once(s_cert_once, []() {
@@ -488,280 +609,264 @@ static X509* getSoftwareRootCert() {
         if (!root_key) return;
         bssl::UniquePtr<X509> cert(X509_new());
         if (!cert) return;
-        X509_set_version(cert.get(), 2);
-        bssl::UniquePtr<BIGNUM> serial_bn(BN_new());
-        if (serial_bn && BN_set_word(serial_bn.get(), 1)) {
-            bssl::UniquePtr<ASN1_INTEGER> serial(BN_to_ASN1_INTEGER(serial_bn.get(), nullptr));
-            if (serial) {
-                X509_set_serialNumber(cert.get(), serial.get());
-            }
+        if (X509_set_version(cert.get(), 2) != 1) return;
+        if (!setSerialNumberFromContent(cert.get(), kDefaultCertSerial,
+                                        sizeof(kDefaultCertSerial))) {
+            return;
         }
-        X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600L);
-        X509_gmtime_adj(X509_getm_notAfter(cert.get()), 63072000L);
-        X509_set_pubkey(cert.get(), root_key);
-        X509_NAME* name = X509_get_subject_name(cert.get());
-        X509_NAME_add_entry_by_txt(
-            name, "CN", MBSTRING_ASC,
-            reinterpret_cast<const uint8_t*>("Android Software Attestation Root"), -1, -1, 0);
-        X509_set_issuer_name(cert.get(), name);
-        bssl::UniquePtr<BASIC_CONSTRAINTS> bc(BASIC_CONSTRAINTS_new());
-        if (bc) {
-            bc->ca = 1;
-            X509_add1_ext_i2d(cert.get(), NID_basic_constraints, bc.get(), 1, 0);
+        const int64_t now_ms = static_cast<int64_t>(time(nullptr)) * 1000;
+        if (!setCertTime(X509_getm_notBefore(cert.get()), now_ms - 3600 * 1000LL) ||
+            !setCertTime(X509_getm_notAfter(cert.get()), now_ms + 63072000LL * 1000LL)) {
+            return;
         }
-        if (!keystore::signCert(cert.get(), root_key)) {
-            s_root_cert = std::move(cert);
+        if (X509_set_pubkey(cert.get(), root_key) != 1) return;
+        bssl::UniquePtr<X509_NAME> name(makeRootSubjectName());
+        if (!name) return;
+        if (X509_set_subject_name(cert.get(), name.get()) != 1 ||
+            X509_set_issuer_name(cert.get(), name.get()) != 1) {
+            return;
         }
+        // KeyUsage keyCertSign and BasicConstraints CA:TRUE, both critical.
+        if (!addKeyUsageExtension(cert.get(), 1u << 5) ||
+            !addBasicConstraintsExtension(cert.get(), /*is_ca=*/true)) {
+            return;
+        }
+        if (!signTbsWithKey(cert.get(), root_key)) return;
+        s_root_cert = std::move(cert);
     });
     return s_root_cert.get();
 }
+
+bool generateRsaKey(int key_size_bits, uint64_t exponent, bssl::UniquePtr<EVP_PKEY>* out) {
+    if (key_size_bits <= 0 || exponent < 3 || (exponent & 1) == 0) return false;
+    std::array<uint8_t, 8> exp_bytes{};
+    for (int i = 0; i < 8; ++i) {
+        exp_bytes[7 - i] = static_cast<uint8_t>((exponent >> (8 * i)) & 0xff);
+    }
+    bssl::UniquePtr<RSA> rsa(RSA_new());
+    bssl::UniquePtr<BIGNUM> e(BN_bin2bn(exp_bytes.data(), exp_bytes.size(), nullptr));
+    if (!rsa || !e || RSA_generate_key_ex(rsa.get(), key_size_bits, e.get(), nullptr) != 1) {
+        return false;
+    }
+    bssl::UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
+    if (!pkey || EVP_PKEY_set1_RSA(pkey.get(), rsa.get()) != 1) return false;
+    *out = std::move(pkey);
+    return true;
+}
+
+bool generateEcKey(int ec_curve, bool is_agree_key, bssl::UniquePtr<EVP_PKEY>* out) {
+    if (ec_curve == kCurve25519) {
+        uint8_t raw[32];
+        if (RAND_bytes(raw, sizeof(raw)) != 1) return false;
+        int type = is_agree_key ? EVP_PKEY_X25519 : EVP_PKEY_ED25519;
+        bssl::UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new_raw_private_key(type, nullptr, raw, sizeof(raw)));
+        if (!pkey) return false;
+        *out = std::move(pkey);
+        return true;
+    }
+    int nid = ecCurveToNid(ec_curve);
+    if (nid == NID_undef) return false;
+    bssl::UniquePtr<EC_KEY> ec(EC_KEY_new_by_curve_name(nid));
+    if (!ec || EC_KEY_generate_key(ec.get()) != 1) return false;
+    bssl::UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
+    if (!pkey || EVP_PKEY_set1_EC_KEY(pkey.get(), ec.get()) != 1) return false;
+    *out = std::move(pkey);
+    return true;
+}
+
+int writeCertOut(X509* cert, uint8_t* out_buf, size_t out_buf_len) {
+    int len = i2d_X509(cert, nullptr);
+    if (len <= 0) return 0;
+    if (!out_buf || static_cast<size_t>(len) > out_buf_len) return -len;
+    uint8_t* p = out_buf;
+    if (i2d_X509(cert, &p) != len) return 0;
+    return len;
+}
+
+}  // namespace
 
 int getSoftwareRootCertDer(uint8_t* out_cert_buf, size_t out_cert_buf_len) {
     if (!out_cert_buf) return 0;
     X509* root_cert = getSoftwareRootCert();
     if (!root_cert) return 0;
-    auto encoded_or_error = keystore::encodeCert(root_cert);
-    if (std::holds_alternative<keystore::CertUtilsError>(encoded_or_error)) {
-        return 0;
-    }
-    const auto& encoded = std::get<std::vector<uint8_t>>(encoded_or_error);
-    if (encoded.size() > out_cert_buf_len) {
-        return -static_cast<int>(encoded.size());
-    }
-    memcpy(out_cert_buf, encoded.data(), encoded.size());
-    return static_cast<int>(encoded.size());
+    return writeCertOut(root_cert, out_cert_buf, out_cert_buf_len);
 }
 
-int generateSoftwareAttestedKey(int key_type, int rsa_key_size, const uint8_t* challenge,
-                                size_t challenge_len, const uint8_t* attest_app_id_buf,
-                                size_t attest_app_id_len, int is_attest_key,
-                                uint8_t* out_privkey_buf, size_t out_privkey_buf_len,
-                                size_t* out_privkey_len, uint8_t* out_cert_buf,
-                                size_t out_cert_buf_len) {
-    if (!out_privkey_buf || !out_privkey_len || !out_cert_buf) {
-        ALOGE("generateSoftwareAttestedKey: null pointer input");
+bool generateSoftwareKeyMaterial(int algorithm, int key_size_bits, uint64_t rsa_public_exponent,
+                                 int ec_curve, int is_agree_key, uint8_t* out_key,
+                                 size_t out_key_buf_len, size_t* out_key_len,
+                                 int* out_key_format) {
+    if (!out_key || !out_key_len || !out_key_format) return false;
+    *out_key_len = 0;
+
+    if (isSupportedSymmetricAlgorithm(algorithm)) {
+        size_t key_bytes = 0;
+        if (algorithm == kAlgAes) {
+            if (key_size_bits != 128 && key_size_bits != 192 && key_size_bits != 256) return false;
+            key_bytes = static_cast<size_t>(key_size_bits) / 8;
+        } else if (algorithm == kAlgTripleDes) {
+            if (key_size_bits == 168) {
+                key_bytes = 24;  // 168 bits / 7 bits per byte
+            } else if (key_size_bits == 112) {
+                key_bytes = 16;
+            } else {
+                return false;
+            }
+        } else {  // HMAC
+            if (key_size_bits < 64 || key_size_bits > 2048 || (key_size_bits % 8) != 0) {
+                return false;
+            }
+            key_bytes = static_cast<size_t>(key_size_bits) / 8;
+        }
+        if (key_bytes > out_key_buf_len) return false;
+        if (RAND_bytes(out_key, static_cast<int>(key_bytes)) != 1) return false;
+        *out_key_len = key_bytes;
+        *out_key_format = kKeyFormatRaw;
+        return true;
+    }
+
+    if (!isSupportedAsymmetricAlgorithm(algorithm)) return false;
+
+    bssl::UniquePtr<EVP_PKEY> pkey;
+    bool ok = false;
+    if (algorithm == kAlgRsa) {
+        ok = generateRsaKey(key_size_bits, rsa_public_exponent, &pkey);
+    } else {
+        ok = generateEcKey(ec_curve, is_agree_key != 0, &pkey);
+    }
+    if (!ok || !pkey) return false;
+
+    std::vector<uint8_t> pkcs8;
+    if (!encodePkeyToPkcs8(pkey.get(), &pkcs8)) return false;
+    if (pkcs8.size() > out_key_buf_len) return false;
+    memcpy(out_key, pkcs8.data(), pkcs8.size());
+    *out_key_len = pkcs8.size();
+    *out_key_format = kKeyFormatPkcs8;
+    return true;
+}
+
+int generateSoftwareCertificate(const uint8_t* key_data, size_t key_data_len, int key_format,
+                                int algorithm, int /* ec_curve */, int cert_mode,
+                                const uint8_t* signer_pkcs8, size_t signer_pkcs8_len,
+                                const uint8_t* issuer_subject_der, size_t issuer_subject_len,
+                                const uint8_t* serial_content, size_t serial_content_len,
+                                const uint8_t* subject_der, size_t subject_der_len,
+                                int64_t not_before_ms, int64_t not_after_ms,
+                                uint32_t key_usage_bits, int is_ca,
+                                const uint8_t* attestation_ext_der, size_t attestation_ext_len,
+                                uint8_t* out_cert_buf, size_t out_cert_buf_len) {
+    if (!key_data || key_data_len == 0 || key_format != kKeyFormatPkcs8 ||
+        !isSupportedAsymmetricAlgorithm(algorithm)) {
+        return 0;
+    }
+    if (cert_mode < SOFTWARE_CERT_ATTESTED_ROOT_CHAIN ||
+        cert_mode > SOFTWARE_CERT_EMPTY_SIGNATURE) {
         return 0;
     }
 
-    X509* signer_cert_ptr = getSoftwareRootCert();
-    EVP_PKEY* signer_key_ptr = getSoftwareRootKey();
-    if (!signer_cert_ptr || !signer_key_ptr) {
-        ALOGE("generateSoftwareAttestedKey: failed to obtain software root cert or key");
+    bssl::UniquePtr<EVP_PKEY> leaf_key = loadPkcs8PrivateKey(key_data, key_data_len);
+    if (!leaf_key) {
+        ALOGE("generateSoftwareCertificate: failed to parse PKCS#8 key");
         return 0;
     }
 
-    bssl::UniquePtr<EVP_PKEY> pkey(EVP_PKEY_new());
-    if (!pkey) return 0;
+    const uint8_t* serial = serial_content;
+    size_t serial_len = serial_content_len;
+    if (!serial || serial_len == 0) {
+        serial = kDefaultCertSerial;
+        serial_len = sizeof(kDefaultCertSerial);
+    }
 
-    int key_algorithm_val = 3;  // 3 = EC, 1 = RSA
-    int key_size_val = 256;
-
-    if (key_type == 1) {  // RSA
-        key_algorithm_val = 1;
-        key_size_val = (rsa_key_size >= 2048) ? rsa_key_size : 2048;
-        bssl::UniquePtr<RSA> rsa(RSA_new());
-        bssl::UniquePtr<BIGNUM> e(BN_new());
-        if (!rsa || !e || !BN_set_word(e.get(), RSA_F4) ||
-            !RSA_generate_key_ex(rsa.get(), key_size_val, e.get(), nullptr)) {
-            ALOGE("generateSoftwareAttestedKey: RSA generation failed");
+    bssl::UniquePtr<X509_NAME> subject_name;
+    if (subject_der && subject_der_len > 0) {
+        const uint8_t* p = subject_der;
+        subject_name.reset(d2i_X509_NAME(nullptr, &p, static_cast<long>(subject_der_len)));
+        if (!subject_name || p != subject_der + subject_der_len) {
+            ALOGE("generateSoftwareCertificate: invalid subject");
             return 0;
         }
-        if (!EVP_PKEY_set1_RSA(pkey.get(), rsa.get())) return 0;
-    } else {  // EC P-256
-        bssl::UniquePtr<EC_KEY> ec(EC_KEY_new_by_curve_name(NID_X9_62_prime256v1));
-        if (!ec || !EC_KEY_generate_key(ec.get())) {
-            ALOGE("generateSoftwareAttestedKey: EC generation failed");
-            return 0;
-        }
-        if (!EVP_PKEY_set1_EC_KEY(pkey.get(), ec.get())) return 0;
+    } else {
+        subject_name.reset(makeRootSubjectName());
+        if (!subject_name) return 0;
     }
-
-    std::unique_ptr<PKCS8_PRIV_KEY_INFO, decltype(&PKCS8_PRIV_KEY_INFO_free)> p8(
-        EVP_PKEY2PKCS8(pkey.get()), PKCS8_PRIV_KEY_INFO_free);
-    if (!p8) {
-        ALOGE("generateSoftwareAttestedKey: EVP_PKEY2PKCS8 failed");
-        return 0;
-    }
-    int p8_len = i2d_PKCS8_PRIV_KEY_INFO(p8.get(), nullptr);
-    if (p8_len <= 0 || static_cast<size_t>(p8_len) > out_privkey_buf_len) {
-        ALOGE("generateSoftwareAttestedKey: PKCS8 buffer too small or encode failed");
-        return 0;
-    }
-    uint8_t* p8_ptr = out_privkey_buf;
-    if (i2d_PKCS8_PRIV_KEY_INFO(p8.get(), &p8_ptr) <= 0) {
-        ALOGE("generateSoftwareAttestedKey: i2d_PKCS8_PRIV_KEY_INFO failed");
-        return 0;
-    }
-    *out_privkey_len = static_cast<size_t>(p8_len);
 
     bssl::UniquePtr<X509> cert(X509_new());
     if (!cert) return 0;
-    if (!X509_set_version(cert.get(), 2)) return 0;
-
-    bssl::UniquePtr<BIGNUM> serial_bn(BN_new());
-    if (!serial_bn || !BN_pseudo_rand(serial_bn.get(), 64, 0, 0)) return 0;
-    bssl::UniquePtr<ASN1_INTEGER> serial(BN_to_ASN1_INTEGER(serial_bn.get(), nullptr));
-    if (!serial || !X509_set_serialNumber(cert.get(), serial.get())) return 0;
-
-    X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600L);
-    X509_gmtime_adj(X509_getm_notAfter(cert.get()), 63072000L);
-
-    if (!X509_set_pubkey(cert.get(), pkey.get())) return 0;
-    if (!X509_set_issuer_name(cert.get(), X509_get_subject_name(signer_cert_ptr))) return 0;
-
-    X509_NAME* subj = X509_get_subject_name(cert.get());
-    if (!subj || !X509_NAME_add_entry_by_txt(
-                     subj, "CN", MBSTRING_ASC,
-                     reinterpret_cast<const uint8_t*>("Android Keystore Key"), -1, -1, 0)) {
+    if (X509_set_version(cert.get(), 2) != 1) return 0;
+    if (!setSerialNumberFromContent(cert.get(), serial, serial_len)) return 0;
+    if (!setCertTime(X509_getm_notBefore(cert.get()), not_before_ms) ||
+        !setCertTime(X509_getm_notAfter(cert.get()), not_after_ms)) {
         return 0;
     }
+    if (X509_set_pubkey(cert.get(), leaf_key.get()) != 1) return 0;
+    if (X509_set_subject_name(cert.get(), subject_name.get()) != 1) return 0;
 
-    std::vector<uint8_t> boot_key, boot_hash;
-    resolveVerifiedBootFields(&boot_key, &boot_hash);
+    bssl::UniquePtr<EVP_PKEY> external_signer;
+    bssl::UniquePtr<X509_NAME> external_issuer;
+    const X509* signing_cert = nullptr;
+    EVP_PKEY* signing_key = nullptr;
 
-    std::vector<uint8_t> boot_key_der = makeDerTlv(0x04, boot_key);
-    std::vector<uint8_t> boot_hash_der = makeDerTlv(0x04, boot_hash);
-
-    std::vector<uint8_t> rot_val;
-    rot_val.insert(rot_val.end(), boot_key_der.begin(), boot_key_der.end());
-    const std::vector<uint8_t> locked_der = {0x01, 0x01, 0xff};
-    rot_val.insert(rot_val.end(), locked_der.begin(), locked_der.end());
-    const std::vector<uint8_t> verified_der = {0x0A, 0x01, 0x00};
-    rot_val.insert(rot_val.end(), verified_der.begin(), verified_der.end());
-    rot_val.insert(rot_val.end(), boot_hash_der.begin(), boot_hash_der.end());
-    std::vector<uint8_t> rot_seq = makeDerTlv(0x30, rot_val);
-
-    std::vector<uint8_t> tee_items;
-
-    std::vector<uint8_t> purpose_set_val;
-    const std::vector<uint8_t> p_sign = {0x02, 0x01, 0x02};
-    const std::vector<uint8_t> p_verify = {0x02, 0x01, 0x03};
-    purpose_set_val.insert(purpose_set_val.end(), p_sign.begin(), p_sign.end());
-    purpose_set_val.insert(purpose_set_val.end(), p_verify.begin(), p_verify.end());
-    if (is_attest_key) {
-        const std::vector<uint8_t> p_attest = {0x02, 0x01, 0x07};
-        purpose_set_val.insert(purpose_set_val.end(), p_attest.begin(), p_attest.end());
-    }
-    std::vector<uint8_t> purpose_set = makeDerTlv(0x31, purpose_set_val);
-    auto tag1 = makeExplicitContextTlv(1, purpose_set);
-    tee_items.insert(tee_items.end(), tag1.begin(), tag1.end());
-
-    std::vector<uint8_t> alg_int = {0x02, 0x01, static_cast<uint8_t>(key_algorithm_val)};
-    auto tag2 = makeExplicitContextTlv(2, alg_int);
-    tee_items.insert(tee_items.end(), tag2.begin(), tag2.end());
-
-    auto tag3 = makeExplicitContextTlv(3, makeDerInteger(key_size_val));
-    tee_items.insert(tee_items.end(), tag3.begin(), tag3.end());
-
-    std::vector<uint8_t> dig_set_val = {0x02, 0x01, 0x04};
-    std::vector<uint8_t> dig_set = makeDerTlv(0x31, dig_set_val);
-    auto tag5 = makeExplicitContextTlv(5, dig_set);
-    tee_items.insert(tee_items.end(), tag5.begin(), tag5.end());
-
-    if (key_algorithm_val == 3) {
-        auto tag10 = makeExplicitContextTlv(10, makeDerInteger(1));  // 1 = secp256r1 (P-256)
-        tee_items.insert(tee_items.end(), tag10.begin(), tag10.end());
-    }
-
-    if (key_algorithm_val == 1) {
-        const std::vector<uint8_t> mgf_dig_set_val = {0x02, 0x01, 0x02,
-                                                      0x02, 0x01, 0x04};  // SHA-1, SHA-256
-        std::vector<uint8_t> mgf_set = makeDerTlv(0x31, mgf_dig_set_val);
-        auto tag203 = makeExplicitContextTlv(203, mgf_set);
-        tee_items.insert(tee_items.end(), tag203.begin(), tag203.end());
+    if (cert_mode == SOFTWARE_CERT_ATTESTED_ROOT_CHAIN ||
+        cert_mode == SOFTWARE_CERT_ATTESTED_EXTERNAL_SIGNER) {
+        if (!attestation_ext_der || attestation_ext_len == 0) {
+            ALOGE("generateSoftwareCertificate: attestation mode without extension");
+            return 0;
+        }
+        if (cert_mode == SOFTWARE_CERT_ATTESTED_ROOT_CHAIN) {
+            signing_cert = getSoftwareRootCert();
+            signing_key = getSoftwareRootKey();
+            if (!signing_cert || !signing_key) return 0;
+            if (X509_set_issuer_name(cert.get(), X509_get_subject_name(signing_cert)) != 1) {
+                return 0;
+            }
+        } else {
+            if (!signer_pkcs8 || signer_pkcs8_len == 0 ||
+                !issuer_subject_der || issuer_subject_len == 0) {
+                ALOGE("generateSoftwareCertificate: missing external signer data");
+                return 0;
+            }
+            external_signer = loadPkcs8PrivateKey(signer_pkcs8, signer_pkcs8_len);
+            if (!external_signer) {
+                ALOGE("generateSoftwareCertificate: failed to parse signer key");
+                return 0;
+            }
+            const uint8_t* p = issuer_subject_der;
+            external_issuer.reset(
+                d2i_X509_NAME(nullptr, &p, static_cast<long>(issuer_subject_len)));
+            if (!external_issuer || p != issuer_subject_der + issuer_subject_len) {
+                ALOGE("generateSoftwareCertificate: invalid issuer subject");
+                return 0;
+            }
+            if (X509_set_issuer_name(cert.get(), external_issuer.get()) != 1) return 0;
+            signing_key = external_signer.get();
+        }
+    } else if (cert_mode == SOFTWARE_CERT_SELF_SIGNED) {
+        if (X509_set_issuer_name(cert.get(), subject_name.get()) != 1) return 0;
+        signing_key = leaf_key.get();
+    } else {  // SOFTWARE_CERT_EMPTY_SIGNATURE
+        if (X509_set_issuer_name(cert.get(), subject_name.get()) != 1) return 0;
     }
 
-    std::vector<uint8_t> null_val = {0x05, 0x00};
-    auto tag503 = makeExplicitContextTlv(503, null_val);
-    tee_items.insert(tee_items.end(), tag503.begin(), tag503.end());
-
-    std::vector<uint8_t> orig_val = {0x02, 0x01, 0x00};
-    auto tag702 = makeExplicitContextTlv(702, orig_val);
-    tee_items.insert(tee_items.end(), tag702.begin(), tag702.end());
-
-    auto tag704 = makeExplicitContextTlv(704, rot_seq);
-    tee_items.insert(tee_items.end(), tag704.begin(), tag704.end());
-
-    auto tag705 = makeExplicitContextTlv(705, makeDerInteger(osVersionFromProperty()));
-    tee_items.insert(tee_items.end(), tag705.begin(), tag705.end());
-
-    auto tag706 = makeExplicitContextTlv(706, makeDerInteger(patchLevelFromProperty(false)));
-    tee_items.insert(tee_items.end(), tag706.begin(), tag706.end());
-
-    uint32_t patch_day_val = patchLevelFromProperty(true);
-    if (patch_day_val > 0) {
-        const std::vector<uint8_t> patch_with_day = makeDerInteger(patch_day_val);
-        auto tag718 = makeExplicitContextTlv(718, patch_with_day);
-        tee_items.insert(tee_items.end(), tag718.begin(), tag718.end());
-        auto tag719 = makeExplicitContextTlv(719, patch_with_day);
-        tee_items.insert(tee_items.end(), tag719.begin(), tag719.end());
+    if (!addKeyUsageExtension(cert.get(), key_usage_bits)) return 0;
+    if (is_ca) {
+        if (!addBasicConstraintsExtension(cert.get(), /*is_ca=*/true)) return 0;
+    }
+    if (attestation_ext_der && attestation_ext_len > 0) {
+        if (cert_mode != SOFTWARE_CERT_ATTESTED_ROOT_CHAIN &&
+            cert_mode != SOFTWARE_CERT_ATTESTED_EXTERNAL_SIGNER) {
+            ALOGE("generateSoftwareCertificate: unexpected extension in non-attestation mode");
+            return 0;
+        }
+        if (!addAttestationExtension(cert.get(), attestation_ext_der, attestation_ext_len)) {
+            return 0;
+        }
     }
 
-    std::vector<uint8_t> tee_enforced_seq = makeDerTlv(0x30, tee_items);
-
-    std::vector<uint8_t> kd_items;
-    const std::vector<uint8_t> att_ver = {0x02, 0x02, 0x01, 0x2C};
-    const std::vector<uint8_t> att_sec = {0x0A, 0x01, 0x01};
-    const std::vector<uint8_t> km_ver = {0x02, 0x02, 0x01, 0x2C};
-    const std::vector<uint8_t> km_sec = {0x0A, 0x01, 0x01};
-    size_t safe_challenge_len = std::min(challenge_len, static_cast<size_t>(128));
-    std::vector<uint8_t> chal_oct =
-        makeDerTlv(0x04, std::vector<uint8_t>(challenge, challenge + safe_challenge_len));
-    const std::vector<uint8_t> uniq_id = {0x04, 0x00};
-
-    std::vector<uint8_t> sw_items;
-    const uint64_t now_ms = static_cast<uint64_t>(time(nullptr)) * 1000;
-    auto tag701 = makeExplicitContextTlv(701, makeDerInteger(now_ms));
-    sw_items.insert(sw_items.end(), tag701.begin(), tag701.end());
-    if (attest_app_id_buf && attest_app_id_len > 0) {
-        auto tag709 = makeExplicitContextTlv(
-            709, makeDerTlv(0x04, std::vector<uint8_t>(attest_app_id_buf,
-                                                       attest_app_id_buf + attest_app_id_len)));
-        sw_items.insert(sw_items.end(), tag709.begin(), tag709.end());
-    }
-    const std::vector<uint8_t> sw_enforced = makeDerTlv(0x30, sw_items);
-
-    kd_items.insert(kd_items.end(), att_ver.begin(), att_ver.end());
-    kd_items.insert(kd_items.end(), att_sec.begin(), att_sec.end());
-    kd_items.insert(kd_items.end(), km_ver.begin(), km_ver.end());
-    kd_items.insert(kd_items.end(), km_sec.begin(), km_sec.end());
-    kd_items.insert(kd_items.end(), chal_oct.begin(), chal_oct.end());
-    kd_items.insert(kd_items.end(), uniq_id.begin(), uniq_id.end());
-    kd_items.insert(kd_items.end(), sw_enforced.begin(), sw_enforced.end());
-    kd_items.insert(kd_items.end(), tee_enforced_seq.begin(), tee_enforced_seq.end());
-
-    std::vector<uint8_t> kd_seq = makeDerTlv(0x30, kd_items);
-
-    bssl::UniquePtr<ASN1_OCTET_STRING> ext_data(ASN1_OCTET_STRING_new());
-    if (!ext_data || ASN1_OCTET_STRING_set(ext_data.get(), kd_seq.data(),
-                                           static_cast<int>(kd_seq.size())) != 1) {
-        return 0;
-    }
-    bssl::UniquePtr<ASN1_OBJECT> ext_oid(OBJ_txt2obj("1.3.6.1.4.1.11129.2.1.17", 1));
-    if (!ext_oid) return 0;
-    bssl::UniquePtr<X509_EXTENSION> ext(
-        X509_EXTENSION_create_by_OBJ(nullptr, ext_oid.get(), 0, ext_data.get()));
-    if (!ext || !X509_add_ext(cert.get(), ext.get(), -1)) return 0;
-
-    if (auto e = keystore::signCert(cert.get(), signer_key_ptr); e) {
-        ALOGE("generateSoftwareAttestedKey: signCert failed");
-        return 0;
+    if (cert_mode == SOFTWARE_CERT_EMPTY_SIGNATURE) {
+        if (!setEmptySignature(cert.get(), leaf_key.get())) return 0;
+    } else {
+        if (!signTbsWithKey(cert.get(), signing_key)) return 0;
     }
 
-    bssl::UniquePtr<EVP_PKEY> signer_pubkey(X509_get_pubkey(signer_cert_ptr));
-    if (!signer_pubkey || X509_verify(cert.get(), signer_pubkey.get()) != 1) {
-        ALOGE("generateSoftwareAttestedKey: verification failed");
-        return 0;
-    }
-
-    auto encoded_or_error = keystore::encodeCert(cert.get());
-    if (std::holds_alternative<keystore::CertUtilsError>(encoded_or_error)) {
-        return 0;
-    }
-    const auto& encoded = std::get<std::vector<uint8_t>>(encoded_or_error);
-    if (encoded.size() > out_cert_buf_len) {
-        return -static_cast<int>(encoded.size());
-    }
-    memcpy(out_cert_buf, encoded.data(), encoded.size());
-    return static_cast<int>(encoded.size());
+    return writeCertOut(cert.get(), out_cert_buf, out_cert_buf_len);
 }

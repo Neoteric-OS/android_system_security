@@ -95,7 +95,7 @@ pub enum Error {
     #[error("Failed to extract certificate subject.")]
     ExtractSubjectFailed,
 
-    /// This is returned if the C implementation of generateSoftwareAttestedKey failed.
+    /// This is returned if software key or certificate generation failed.
     #[error("Failed to generate software attested key.")]
     GenerateKeyFailed,
 

@@ -86,21 +86,49 @@ int extractSubjectFromCertificate(const uint8_t* cert_buf, size_t cert_len, uint
 // Return value: > 0 (cert length on success), 0 on failure, < 0 if buffer too small (-needed)
 int getSoftwareRootCertDer(uint8_t* out_cert_buf, size_t out_cert_buf_len);
 
-// Generate a software-backed key and signed attestation certificate.
-// key_type: 1 = RSA, 2 = EC (NIST P-256)
-// rsa_key_size: e.g. 2048
-// challenge: attestation challenge bytes
-// attest_app_id_buf, attest_app_id_len: caller AttestationApplicationId (DER)
-// is_attest_key: whether KeyPurpose::ATTEST_KEY is requested
-// out_privkey_buf, out_privkey_buf_len: buffer to receive PKCS#8 private key
-// out_privkey_len: written length of PKCS#8 private key
-// out_cert_buf, out_cert_buf_len: buffer to receive DER X.509 certificate
-// Return value: > 0 (cert length on success), 0 on failure, < 0 if cert buffer too small (-needed)
-int generateSoftwareAttestedKey(int key_type, int rsa_key_size, const uint8_t* challenge,
-                                size_t challenge_len, const uint8_t* attest_app_id_buf,
-                                size_t attest_app_id_len, int is_attest_key,
-                                uint8_t* out_privkey_buf, size_t out_privkey_buf_len,
-                                size_t* out_privkey_len, uint8_t* out_cert_buf,
-                                size_t out_cert_buf_len);
+// KeyMint Algorithm enum values are passed directly for `algorithm` (RSA=1, EC=3,
+// AES=32, TRIPLE_DES=33, HMAC=128). `ec_curve` is the KeyMint EcCurve enum value
+// (P_224=0, P_256=1, P_384=2, P_521=3, CURVE_25519=4).  For Curve25519 keys,
+// `is_agree_key` selects X25519 when non-zero and Ed25519 otherwise.
+//
+// Generate software key material matching the requested parameters.  Asymmetric
+// keys (including Curve25519) are returned as PKCS#8, symmetric keys as raw
+// bytes. `out_key_format` receives the KeyMint KeyFormat value (PKCS8=1, RAW=3)
+// of the emitted material.
+bool generateSoftwareKeyMaterial(int algorithm, int key_size_bits, uint64_t rsa_public_exponent,
+                                 int ec_curve, int is_agree_key, uint8_t* out_key,
+                                 size_t out_key_buf_len, size_t* out_key_len,
+                                 int* out_key_format);
+
+// Certificate generation modes.
+#define SOFTWARE_CERT_ATTESTED_ROOT_CHAIN 0
+#define SOFTWARE_CERT_ATTESTED_EXTERNAL_SIGNER 1
+#define SOFTWARE_CERT_SELF_SIGNED 2
+#define SOFTWARE_CERT_EMPTY_SIGNATURE 3
+
+// Generate a DER-encoded X.509 leaf certificate for an asymmetric software key.
+//
+// key_data/key_data_len must contain PKCS#8 material.  signer_pkcs8 and
+// issuer_subject_der are only used for SOFTWARE_CERT_ATTESTED_EXTERNAL_SIGNER.
+// serial_content is the contents octets of an ASN.1 INTEGER (Tag::CERTIFICATE_SERIAL
+// is BIGNUM/two's-complement content); it defaults to 1 if null/empty when
+// passed as null.  subject_der is the DER-encoded X.509 Name. key_usage_bits is
+// a bitmask using KeyUsage bit numbers (0=digitalSignature, 2=keyEncipherment,
+// 3=dataEncipherment, 4=keyAgreement, 5=keyCertSign).  attestation_ext is the
+// DER-encoded KeyDescription SEQUENCE (without the extension OID wrapper), or
+// null/empty when no attestation extension is wanted.
+//
+// Return value: > 0 (cert length on success), 0 on failure, < 0 if `out_cert_buf`
+// is null or too small, with -needed as the required size.
+int generateSoftwareCertificate(const uint8_t* key_data, size_t key_data_len, int key_format,
+                                int algorithm, int ec_curve, int cert_mode,
+                                const uint8_t* signer_pkcs8, size_t signer_pkcs8_len,
+                                const uint8_t* issuer_subject_der, size_t issuer_subject_len,
+                                const uint8_t* serial_content, size_t serial_content_len,
+                                const uint8_t* subject_der, size_t subject_der_len,
+                                int64_t not_before_ms, int64_t not_after_ms,
+                                uint32_t key_usage_bits, int is_ca,
+                                const uint8_t* attestation_ext_der, size_t attestation_ext_len,
+                                uint8_t* out_cert_buf, size_t out_cert_buf_len);
 
 #endif  //  __CRYPTO_H__

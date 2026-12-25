@@ -17,6 +17,7 @@
 //! to talk to.
 
 use crate::async_task::AsyncTask;
+use crate::attestation_compat::is_simulated_blob;
 use crate::gc::Gc;
 use crate::km_compat::{BacklevelKeyMintWrapper, KeyMintV1};
 use crate::ks_err;
@@ -179,6 +180,13 @@ static GC: LazyLock<Arc<Gc>> = LazyLock::new(|| {
     Arc::new(Gc::new_init_with(ASYNC_TASK.clone(), || {
         (
             Box::new(|uuid, blob| {
+                // Simulated software keys only exist in the software KeyMint's
+                // in-process blob format and are not known to the TEE/StrongBox
+                // implementation that owns `uuid`.  There is no hardware state
+                // to invalidate.
+                if is_simulated_blob(blob) {
+                    return Ok(());
+                }
                 let km_dev = get_keymint_dev_by_uuid(uuid).map(|(dev, _)| dev)?;
                 let _wp = wd::watch("invalidate key closure: calling IKeyMintDevice::deleteKey");
                 map_km_error(km_dev.deleteKey(blob))
@@ -216,6 +224,8 @@ fn keymint_service_name(security_level: &SecurityLevel) -> Result<Option<String>
                 None
             }
         }
+        // The software KeyMint device is exposed by the keystore compat service.
+        SecurityLevel::SOFTWARE => None,
         _ => {
             return Err(Error::Km(ErrorCode::HARDWARE_TYPE_UNAVAILABLE)).context(ks_err!(
                 "Trying to find keymint for security level: {:?}",

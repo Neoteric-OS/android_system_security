@@ -15,7 +15,8 @@
 //! This crate implements the IKeystoreSecurityLevel interface.
 
 use crate::attestation_compat::{
-    generate_software_key_for_uid, is_simulated_blob, strip_simulated_blob,
+    export_software_attestation_signer, generate_software_key_for_uid, is_simulated_blob,
+    strip_simulated_blob, wrap_simulated_blob, wrap_soft_creation_result,
 };
 use crate::attestation_key_utils::{get_attest_key_info, AttestationKeyInfo};
 use crate::audit_log::{
@@ -56,8 +57,8 @@ use crate::{
     permission::KeyPerm,
 };
 use android_hardware_security_keymint::aidl::android::hardware::security::keymint::{
-    Algorithm::Algorithm, AttestationKey::AttestationKey, Certificate::Certificate,
-    EcCurve::EcCurve, HardwareAuthenticatorType::HardwareAuthenticatorType,
+    Algorithm::Algorithm, AttestationKey::AttestationKey, BeginResult::BeginResult,
+    Certificate::Certificate, EcCurve::EcCurve, HardwareAuthenticatorType::HardwareAuthenticatorType,
     IKeyMintDevice::IKeyMintDevice, KeyCreationResult::KeyCreationResult, KeyFormat::KeyFormat,
     KeyMintHardwareInfo::KeyMintHardwareInfo, KeyOrigin::KeyOrigin, KeyParameter::KeyParameter,
     KeyParameterValue::KeyParameterValue, SecurityLevel::SecurityLevel, Tag::Tag,
@@ -120,6 +121,74 @@ fn derive_ec_key_size_from_curve(params: &[KeyParameter]) -> Option<i32> {
         EcCurve::P_384 => Some(384),
         EcCurve::P_521 => Some(521),
         _ => None,
+    }
+}
+
+fn software_keymint_device() -> Result<Strong<dyn IKeyMintDevice>> {
+    let (dev, _, _) = get_keymint_device(&SecurityLevel::SOFTWARE)
+        .context(ks_err!("Failed to obtain software KeyMint device"))?;
+    Ok(dev)
+}
+
+/// Decide whether a hardware key-generation failure may be retried in software.
+/// Only TEE devices use this path (StrongBox never does), and permanent caller or
+/// parameter errors must not be masked by silently creating a software key.
+fn should_fallback_to_software(hw_err: &anyhow::Error) -> bool {
+    let km_err = hw_err.chain().find_map(|cause| {
+        cause.downcast_ref::<Error>().and_then(|e| match e {
+            Error::Km(code) => Some(*code),
+            _ => None,
+        })
+    });
+    match km_err {
+        // Non-KeyMint errors (e.g. binder transport failures) may be transient.
+        None => true,
+        Some(code) => !matches!(
+            code,
+            ErrorCode::HARDWARE_TYPE_UNAVAILABLE
+                | ErrorCode::UNSUPPORTED_PURPOSE
+                | ErrorCode::INCOMPATIBLE_PURPOSE
+                | ErrorCode::UNSUPPORTED_ALGORITHM
+                | ErrorCode::INCOMPATIBLE_ALGORITHM
+                | ErrorCode::UNSUPPORTED_KEY_SIZE
+                | ErrorCode::UNSUPPORTED_BLOCK_MODE
+                | ErrorCode::INCOMPATIBLE_BLOCK_MODE
+                | ErrorCode::UNSUPPORTED_MAC_LENGTH
+                | ErrorCode::INVALID_MAC_LENGTH
+                | ErrorCode::UNSUPPORTED_PADDING_MODE
+                | ErrorCode::INCOMPATIBLE_PADDING_MODE
+                | ErrorCode::UNSUPPORTED_DIGEST
+                | ErrorCode::INCOMPATIBLE_DIGEST
+                | ErrorCode::INVALID_EXPIRATION_TIME
+                | ErrorCode::INVALID_USER_ID
+                | ErrorCode::INVALID_AUTHORIZATION_TIMEOUT
+                | ErrorCode::INCOMPATIBLE_MGF_DIGEST
+                | ErrorCode::UNSUPPORTED_MGF_DIGEST
+                | ErrorCode::UNSUPPORTED_KEY_FORMAT
+                | ErrorCode::INCOMPATIBLE_KEY_FORMAT
+                | ErrorCode::INVALID_INPUT_LENGTH
+                | ErrorCode::INVALID_ARGUMENT
+                | ErrorCode::UNSUPPORTED_TAG
+                | ErrorCode::INVALID_TAG
+                | ErrorCode::IMPORT_PARAMETER_MISMATCH
+                | ErrorCode::MISSING_NONCE
+                | ErrorCode::INVALID_NONCE
+                | ErrorCode::MISSING_MAC_LENGTH
+                | ErrorCode::MISSING_MIN_MAC_LENGTH
+                | ErrorCode::UNSUPPORTED_MIN_MAC_LENGTH
+                | ErrorCode::UNSUPPORTED_KDF
+                | ErrorCode::UNSUPPORTED_EC_CURVE
+                | ErrorCode::UNSUPPORTED_EC_FIELD
+                | ErrorCode::ATTESTATION_CHALLENGE_MISSING
+                | ErrorCode::ATTESTATION_APPLICATION_ID_MISSING
+                | ErrorCode::CANNOT_ATTEST_IDS
+                | ErrorCode::ATTESTATION_IDS_NOT_PROVISIONED
+                | ErrorCode::MISSING_NOT_BEFORE
+                | ErrorCode::MISSING_NOT_AFTER
+                | ErrorCode::MISSING_ISSUER_SUBJECT
+                | ErrorCode::INVALID_ISSUER_SUBJECT
+                | ErrorCode::UNSUPPORTED_ML_DSA_VARIANT
+        ),
     }
 }
 
@@ -202,7 +271,7 @@ impl KeystoreSecurityLevel {
         let mut key_parameters = key_characteristics_to_internal(key_characteristics);
 
         key_parameters
-            .push(KsKeyParam::new(KsKeyParamValue::UserID(user.0), SecurityLevel::SOFTWARE));
+            .push(KsKeyParam::new(KsKeyParamValue::UserID(user.0), SecurityLevel::KEYSTORE));
 
         let creation_date = DateTime::now().context(ks_err!("Trying to make creation time."))?;
 
@@ -374,65 +443,94 @@ impl KeystoreSecurityLevel {
             .context(ks_err!("Failed to handle super encryption."))?;
 
         let is_simulated = is_simulated_blob(&km_blob);
-        let soft_keymint_device = if is_simulated {
-            match get_keymint_device(&SecurityLevel::SOFTWARE) {
-                Ok((dev, _, _)) => Some(dev),
-                Err(e) => {
-                    warn!("Failed to obtain software keymint device for simulated key operation: {:?}", e);
-                    None
+        let mut key_id_guard = key_id_guard;
+        let blob_km_uuid = blob_metadata.km_uuid().copied();
+
+        let do_begin = |target_km: &Strong<dyn IKeyMintDevice>,
+                        actual_blob: &[u8]|
+         -> std::result::Result<BeginResult, Error> {
+            loop {
+                match map_km_error({
+                    let _wp = self.watch(
+                        "KeystoreSecurityLevel::create_operation: calling IKeyMintDevice::begin",
+                    );
+                    target_km.begin(
+                        purpose,
+                        actual_blob,
+                        operation_parameters,
+                        immediate_hat.as_ref(),
+                    )
+                }) {
+                    Err(Error::Km(ErrorCode::TOO_MANY_OPERATIONS)) => {
+                        self.operation_db.prune(caller_uid, forced)?;
+                        continue;
+                    }
+                    v @ Err(Error::Km(ErrorCode::INVALID_KEY_BLOB)) => {
+                        if let Some((key_id, _)) = key_properties {
+                            if let Ok(Some(key)) =
+                                DB.with(|db| db.borrow_mut().load_key_descriptor(key_id))
+                            {
+                                log_key_integrity_violation(&key);
+                            } else {
+                                error!("Failed to load key descriptor for audit log");
+                            }
+                        }
+                        return v;
+                    }
+                    v => return v,
                 }
             }
-        } else {
-            None
         };
 
-        let (begin_result, upgraded_blob) = self
-            .upgrade_keyblob_if_required_with(
-                key_id_guard,
-                &km_blob,
-                blob_metadata.km_uuid().copied(),
-                operation_parameters,
-                |blob| {
-                    let actual_blob = if is_simulated {
-                        strip_simulated_blob(blob)
-                    } else {
-                        blob
-                    };
-                    let target_km = soft_keymint_device.as_ref().unwrap_or(&self.keymint);
-                    loop {
-                        match map_km_error({
-                            let _wp = self.watch(
-                                "KeystoreSecurityLevel::create_operation: calling IKeyMintDevice::begin",
-                            );
-                            target_km.begin(
-                                purpose,
-                                actual_blob,
-                                operation_parameters,
-                                immediate_hat.as_ref(),
-                            )
-                        }) {
-                            Err(Error::Km(ErrorCode::TOO_MANY_OPERATIONS)) => {
-                                self.operation_db.prune(caller_uid, forced)?;
-                                continue;
-                            }
-                            v @ Err(Error::Km(ErrorCode::INVALID_KEY_BLOB)) => {
-                                if let Some((key_id, _)) = key_properties {
-                                    if let Ok(Some(key)) =
-                                        DB.with(|db| db.borrow_mut().load_key_descriptor(key_id))
-                                    {
-                                        log_key_integrity_violation(&key);
-                                    } else {
-                                        error!("Failed to load key descriptor for audit log");
-                                    }
-                                }
-                                return v;
-                            }
-                            v => return v,
-                        }
-                    }
-                },
+        let (begin_result, upgraded_blob) = if is_simulated {
+            let soft_dev = software_keymint_device().context(ks_err!(
+                "Failed to obtain software keymint device for simulated key operation."
+            ))?;
+            let actual_blob = strip_simulated_blob(&km_blob);
+            let mut upgraded_marked: Option<Vec<u8>> = None;
+            let mut attempt = do_begin(&soft_dev, actual_blob);
+            if matches!(
+                &attempt,
+                Err(Error::Km(ErrorCode::KEY_REQUIRES_UPGRADE))
+            ) {
+                let upgraded = map_km_error({
+                    let _wp = self.watch(
+                        "KeystoreSecurityLevel::create_operation: calling IKeyMintDevice::upgradeKey (software)",
+                    );
+                    soft_dev.upgradeKey(actual_blob, operation_parameters)
+                })
+                .context(ks_err!("Failed to upgrade software key blobs."))?;
+                let marked = wrap_simulated_blob(&upgraded);
+                if let Some(kid) = key_id_guard.take() {
+                    Self::store_upgraded_keyblob(kid, blob_km_uuid, &km_blob, &marked)
+                        .context(ks_err!("Failed to store upgraded software key blob."))?;
+                }
+                upgraded_marked = Some(marked);
+                let new_actual = strip_simulated_blob(upgraded_marked.as_ref().unwrap());
+                attempt = do_begin(&soft_dev, new_actual);
+            }
+            if upgraded_marked.is_none() && km_blob.force_reencrypt() {
+                if let Some(kid) = key_id_guard.take() {
+                    Self::store_upgraded_keyblob(kid, blob_km_uuid, &km_blob, &km_blob)
+                        .context(ks_err!(
+                            "store_upgraded_keyblob failed in forced reencrypt"
+                        ))?;
+                }
+            }
+            (
+                attempt.context(ks_err!("Failed to begin operation."))?,
+                upgraded_marked,
             )
-            .context(ks_err!("Failed to begin operation."))?;
+        } else {
+            self.upgrade_keyblob_if_required_with(
+                key_id_guard.take(),
+                &km_blob,
+                blob_km_uuid,
+                operation_parameters,
+                |blob| do_begin(&self.keymint, blob),
+            )
+            .context(ks_err!("Failed to begin operation."))?
+        };
 
         let operation_challenge =
             auth_info.finalize_create_authorization(Challenge(begin_result.challenge));
@@ -503,6 +601,16 @@ impl KeystoreSecurityLevel {
             return Err(Error::Rc(ResponseCode::INVALID_ARGUMENT)).context(ks_err!(
                 "KeystoreSecurityLevel::add_required_parameters: \
                 Specifying Tag::CREATION_DATETIME is not allowed."
+            ));
+        }
+
+        // The attestation application ID is derived by Keystore from the
+        // calling UID; allowing a caller-supplied value would create a
+        // duplicate (or spoofed) AAID for the backend.
+        if params.iter().any(|kp| kp.tag == Tag::ATTESTATION_APPLICATION_ID) {
+            return Err(Error::Rc(ResponseCode::INVALID_ARGUMENT)).context(ks_err!(
+                "KeystoreSecurityLevel::add_required_parameters: \
+                Specifying Tag::ATTESTATION_APPLICATION_ID is not allowed."
             ));
         }
 
@@ -809,7 +917,47 @@ impl KeystoreSecurityLevel {
                 .context(ks_err!("Trying to get an attestation key"))?,
         };
 
-        let hardware_attempt = match attestation_key_info {
+        let (software_signer, fallback_requires_external_signer) = match &attestation_key_info {
+            Some(AttestationKeyInfo::UserGenerated { blob, issuer_subject, .. }) => {
+                match export_software_attestation_signer(blob, issuer_subject) {
+                    Some(signer) => (Some(signer), false),
+                    None => (None, true),
+                }
+            }
+            Some(AttestationKeyInfo::RkpdProvisioned { .. }) => (None, true),
+            None => (None, false),
+        };
+
+        let has_attestation_challenge =
+            params.iter().any(|kp| kp.tag == Tag::ATTESTATION_CHALLENGE);
+        let is_asymmetric_algorithm = params.iter().any(|kp| {
+            kp.tag == Tag::ALGORITHM
+                && matches!(
+                    kp.value,
+                    KeyParameterValue::Algorithm(Algorithm::RSA)
+                        | KeyParameterValue::Algorithm(Algorithm::EC)
+                        | KeyParameterValue::Algorithm(Algorithm::ML_DSA)
+                )
+        });
+        if is_asymmetric_algorithm && attest_key_descriptor.is_some() && !has_attestation_challenge
+        {
+            return Err(Error::Km(ErrorCode::ATTESTATION_CHALLENGE_MISSING)).context(ks_err!(
+                "An attestation key was provided without an attestation challenge."
+            ));
+        }
+        let uses_software_attest_key = software_signer.is_some()
+            && attest_key_descriptor.is_some()
+            && has_attestation_challenge;
+        let hardware_attempt: Result<KeyCreationResult> = if uses_software_attest_key {
+            // A software-generated attestation key blob cannot be parsed by the
+            // TEE/StrongBox KeyMint. Skip the doomed hardware attempt and go
+            // straight to software generation with the exported signer.
+            let _ = attestation_key_info;
+            Err(Error::Km(ErrorCode::UNKNOWN_ERROR)).context(ks_err!(
+                "Software attestation key requires software key generation."
+            ))
+        } else {
+            match attestation_key_info {
             Some(AttestationKeyInfo::UserGenerated {
                 key_id_guard,
                 blob,
@@ -876,23 +1024,44 @@ impl KeystoreSecurityLevel {
                  attestation key and params: {:?}.",
                 log_security_safe_params(&params)
             )),
+            }
         };
 
         let creation_result = match hardware_attempt {
             Ok(result) => result,
             Err(hw_err) => {
+                let is_tee = self.security_level == SecurityLevel::TRUSTED_ENVIRONMENT;
+                let allowed_error = should_fallback_to_software(&hw_err);
+                let can_satisfy_attest_key = !fallback_requires_external_signer
+                    && (attest_key_descriptor.is_none()
+                        || (software_signer.is_some() && has_attestation_challenge));
+                if !is_tee || !allowed_error || !can_satisfy_attest_key {
+                    return Err(hw_err).context(ks_err!(
+                        "Hardware key generation failed and software fallback is not permitted (tee={}, allowed={}, attest_key_ok={}) for Key {:?} with params: {:?}.",
+                        is_tee,
+                        allowed_error,
+                        can_satisfy_attest_key,
+                        key.alias,
+                        log_security_safe_params(&params)
+                    ));
+                }
                 info!(
                     "Hardware key generation failed ({:?}); attempting software key generation for uid {:?}",
                     hw_err, caller_uid
                 );
-                match generate_software_key_for_uid(caller_uid, &params) {
-                    Some(sw_result) => sw_result,
-                    None => {
+                match generate_software_key_for_uid(
+                    caller_uid,
+                    &params,
+                    software_signer.as_ref(),
+                ) {
+                    Ok(sw_result) => sw_result,
+                    Err(sw_err) => {
+                        warn!("Software key generation failed: {:?}", sw_err);
                         return Err(hw_err).context(ks_err!(
                             "While generating Key {:?} with params: {:?}.",
                             key.alias,
                             log_security_safe_params(&params)
-                        ))
+                        ));
                     }
                 }
             }
@@ -1061,28 +1230,77 @@ impl KeystoreSecurityLevel {
 
         let masking_key = masking_key.unwrap_or(ZERO_BLOB_32);
 
-        let (creation_result, _) = self
-            .upgrade_keyblob_if_required_with(
-                Some(wrapping_key_id_guard),
-                &wrapping_key_blob,
-                wrapping_blob_metadata.km_uuid().copied(),
-                &[],
-                |wrapping_blob| {
-                    let _wp = self.watch(
-                        "KeystoreSecurityLevel::import_wrapped_key: calling IKeyMintDevice::importWrappedKey.",
-                    );
-                    let creation_result = map_km_error(self.keymint.importWrappedKey(
-                        wrapped_data,
-                        wrapping_blob,
-                        masking_key,
-                        params,
-                        pw_sid,
-                        fp_sid,
-                    ))?;
-                    Ok(creation_result)
-                },
+        let creation_result = if is_simulated_blob(&wrapping_key_blob) {
+            let soft_dev = software_keymint_device().context(ks_err!(
+                "import_wrapped_key: Failed to obtain software KeyMint device"
+            ))?;
+            let mut wrapping_key_id_guard = Some(wrapping_key_id_guard);
+            let wrapping_km_uuid = wrapping_blob_metadata.km_uuid().copied();
+            let actual_blob = strip_simulated_blob(&wrapping_key_blob);
+            let call_import = |blob: &[u8]| {
+                let _wp = self.watch(concat!(
+                    "KeystoreSecurityLevel::import_wrapped_key: ",
+                    "calling IKeyMintDevice::importWrappedKey (software)."
+                ));
+                map_km_error(soft_dev.importWrappedKey(
+                    wrapped_data,
+                    blob,
+                    masking_key,
+                    params,
+                    pw_sid,
+                    fp_sid,
+                ))
+            };
+            let mut result = call_import(actual_blob);
+            if matches!(&result, Err(Error::Km(ErrorCode::KEY_REQUIRES_UPGRADE))) {
+                let upgraded = map_km_error({
+                    let _wp = self.watch(concat!(
+                        "KeystoreSecurityLevel::import_wrapped_key: ",
+                        "calling IKeyMintDevice::upgradeKey (software)."
+                    ));
+                    soft_dev.upgradeKey(actual_blob, &[])
+                })
+                .context(ks_err!("Failed to upgrade software wrapping key blob."))?;
+                let marked = wrap_simulated_blob(&upgraded);
+                if let Some(kid) = wrapping_key_id_guard.take() {
+                    Self::store_upgraded_keyblob(
+                        kid,
+                        wrapping_km_uuid,
+                        &wrapping_key_blob,
+                        &marked,
+                    )
+                    .context(ks_err!("Failed to store upgraded wrapping key blob."))?;
+                }
+                result = call_import(strip_simulated_blob(&marked));
+            }
+            wrap_soft_creation_result(
+                result.context(ks_err!("Software importWrappedKey failed."))?,
             )
-            .context(ks_err!())?;
+        } else {
+            let (creation_result, _) = self
+                .upgrade_keyblob_if_required_with(
+                    Some(wrapping_key_id_guard),
+                    &wrapping_key_blob,
+                    wrapping_blob_metadata.km_uuid().copied(),
+                    &[],
+                    |wrapping_blob| {
+                        let _wp = self.watch(
+                            "KeystoreSecurityLevel::import_wrapped_key: calling IKeyMintDevice::importWrappedKey.",
+                        );
+                        let creation_result = map_km_error(self.keymint.importWrappedKey(
+                            wrapped_data,
+                            wrapping_blob,
+                            masking_key,
+                            params,
+                            pw_sid,
+                            fp_sid,
+                        ))?;
+                        Ok(creation_result)
+                    },
+                )
+                .context(ks_err!())?;
+            creation_result
+        };
 
         self.store_new_key(key, creation_result, user, None)
             .context(ks_err!("Trying to store the new key for {user:?}"))
@@ -1207,6 +1425,14 @@ impl KeystoreSecurityLevel {
         check_key_permission(KeyPerm::ConvertStorageKeyToEphemeral, storage_key, &None)
             .context(ks_err!("Check permission"))?;
 
+        if is_simulated_blob(key_blob) {
+            // Software KeyMint does not implement storage-key conversion and software
+            // fallback keys are not storage keys in the first place.
+            return Err(Error::Km(ErrorCode::INVALID_ARGUMENT)).context(ks_err!(
+                "convertStorageKeyToEphemeral is not supported for software-generated keys."
+            ));
+        }
+
         let km_dev = &self.keymint;
         let res = {
             let _wp = self.watch(concat!(
@@ -1257,11 +1483,23 @@ impl KeystoreSecurityLevel {
         check_key_permission(KeyPerm::Delete, key, &None)
             .context(ks_err!("delete_key: Checking delete permissions"))?;
 
-        let km_dev = &self.keymint;
-        {
-            let _wp =
-                self.watch("KeystoreSecuritylevel::delete_key: calling IKeyMintDevice::deleteKey");
-            map_km_error(km_dev.deleteKey(key_blob)).context(ks_err!("keymint device deleteKey"))
+        if is_simulated_blob(key_blob) {
+            let soft_dev = software_keymint_device().context(ks_err!(
+                "delete_key: Failed to obtain software KeyMint device"
+            ))?;
+            let actual_blob = strip_simulated_blob(key_blob);
+            let _wp = self.watch(
+                "KeystoreSecuritylevel::delete_key: calling IKeyMintDevice::deleteKey (software)",
+            );
+            map_km_error(soft_dev.deleteKey(actual_blob))
+                .context(ks_err!("software keymint device deleteKey"))
+        } else {
+            let km_dev = &self.keymint;
+            let _wp = self.watch(
+                "KeystoreSecuritylevel::delete_key: calling IKeyMintDevice::deleteKey",
+            );
+            map_km_error(km_dev.deleteKey(key_blob))
+                .context(ks_err!("keymint device deleteKey"))
         }
     }
 }

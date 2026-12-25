@@ -70,6 +70,7 @@ struct KeyUsageExtension {
     bool isSigningKey;
     bool isEncryptionKey;
     bool isCertificationKey;
+    bool isKeyAgreementKey = false;
 };
 
 struct BasicConstraintsExtension {

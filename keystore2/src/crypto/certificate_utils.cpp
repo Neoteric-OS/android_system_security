@@ -38,6 +38,7 @@ namespace {
 constexpr int kDigitalSignatureKeyUsageBit = 0;
 constexpr int kKeyEnciphermentKeyUsageBit = 2;
 constexpr int kDataEnciphermentKeyUsageBit = 3;
+constexpr int kKeyAgreementKeyUsageBit = 4;
 constexpr int kKeyCertSignBit = 5;
 constexpr int kMaxKeyUsageBit = 8;
 
@@ -136,7 +137,8 @@ makeBasicConstraintsExtension(bool is_ca, std::optional<int> path_length) {
 }
 
 std::variant<CertUtilsError, ASN1_BIT_STRING_Ptr>
-makeKeyUsageExtension(bool is_signing_key, bool is_encryption_key, bool is_cert_key) {
+makeKeyUsageExtension(bool is_signing_key, bool is_encryption_key, bool is_cert_key,
+                      bool is_key_agreement_key = false) {
     // Build BIT_STRING with correct contents.
     ASN1_BIT_STRING_Ptr key_usage(ASN1_BIT_STRING_new());
     if (!key_usage) {
@@ -158,6 +160,12 @@ makeKeyUsageExtension(bool is_signing_key, bool is_encryption_key, bool is_cert_
     if (is_encryption_key) {
         if (!ASN1_BIT_STRING_set_bit(key_usage.get(), kKeyEnciphermentKeyUsageBit, 1) ||
             !ASN1_BIT_STRING_set_bit(key_usage.get(), kDataEnciphermentKeyUsageBit, 1)) {
+            return CertUtilsError::BoringSsl;
+        }
+    }
+
+    if (is_key_agreement_key) {
+        if (!ASN1_BIT_STRING_set_bit(key_usage.get(), kKeyAgreementKeyUsageBit, 1)) {
             return CertUtilsError::BoringSsl;
         }
     }
@@ -309,7 +317,8 @@ makeCert(const EVP_PKEY* evp_pkey,
     if (keyUsageEx) {
         // Make and add the key usage extension.
         auto key_usage_extensionV = makeKeyUsageExtension(
-            keyUsageEx->isSigningKey, keyUsageEx->isEncryptionKey, keyUsageEx->isCertificationKey);
+            keyUsageEx->isSigningKey, keyUsageEx->isEncryptionKey, keyUsageEx->isCertificationKey,
+            keyUsageEx->isKeyAgreementKey);
         if (auto error = std::get_if<CertUtilsError>(&key_usage_extensionV)) {
             return *error;
         }

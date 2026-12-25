@@ -82,17 +82,21 @@ pub fn export_key(
                 .ok_or_else(|| bloberr!("Failed to determine curve for EC key!"))?;
             match curve {
                 KeyParameterValue::EcCurve(EcCurve::CURVE_25519) => key_material,
-                KeyParameterValue::EcCurve(EcCurve::P_224) => {
-                    pkcs8_wrap_nist_key(&key_material, EcCurve::P_224)?
-                }
-                KeyParameterValue::EcCurve(EcCurve::P_256) => {
-                    pkcs8_wrap_nist_key(&key_material, EcCurve::P_256)?
-                }
-                KeyParameterValue::EcCurve(EcCurve::P_384) => {
-                    pkcs8_wrap_nist_key(&key_material, EcCurve::P_384)?
-                }
-                KeyParameterValue::EcCurve(EcCurve::P_521) => {
-                    pkcs8_wrap_nist_key(&key_material, EcCurve::P_521)?
+                KeyParameterValue::EcCurve(EcCurve::P_224)
+                | KeyParameterValue::EcCurve(EcCurve::P_256)
+                | KeyParameterValue::EcCurve(EcCurve::P_384)
+                | KeyParameterValue::EcCurve(EcCurve::P_521) => {
+                    if is_pkcs8_private_key_info(&key_material) {
+                        // Keys imported into the software KeyMint store their PKCS#8
+                        // input unchanged, while generated keys store SEC1 ECPrivateKey.
+                        key_material
+                    } else {
+                        let curve = match curve {
+                            KeyParameterValue::EcCurve(c) => *c,
+                            _ => unreachable!(),
+                        };
+                        pkcs8_wrap_nist_key(&key_material, curve)?
+                    }
                 }
                 _ => {
                     return Err(bloberr!("Unexpected EC curve {curve:?}"));
@@ -151,6 +155,31 @@ const DER_VERSION_0: &[u8] = &[
     0x01, // len
     0x00, // value 0
 ];
+
+/// Return true if `data` looks like a DER-encoded PKCS#8 PrivateKeyInfo.
+/// Generated software KeyMint blobs store SEC1 ECPrivateKey material for NIST
+/// curves, but imported keys (including our generated keys) store PKCS#8.
+fn is_pkcs8_private_key_info(data: &[u8]) -> bool {
+    if data.len() < 8 || data[0] != 0x30 {
+        return false;
+    }
+    let (content_len, header_len) = match data[1] {
+        n if n < 0x80 => (n as usize, 2usize),
+        0x81 if data.len() >= 3 => (data[2] as usize, 3usize),
+        0x82 if data.len() >= 4 => (((data[2] as usize) << 8) | data[3] as usize, 4usize),
+        _ => return false,
+    };
+    if header_len.checked_add(content_len) != Some(data.len()) {
+        return false;
+    }
+    let content = &data[header_len..];
+    // version INTEGER 0, followed by AlgorithmIdentifier SEQUENCE.
+    content.len() >= 5
+        && content[0] == 0x02
+        && content[1] == 0x01
+        && content[2] == 0x00
+        && content[3] == 0x30
+}
 
 /// Given a NIST curve EC key in the form of a DER-encoded `ECPrivateKey`
 /// (RFC 5915 s3), wrap it in a DER-encoded PKCS#8 format (RFC 5208 s5).
